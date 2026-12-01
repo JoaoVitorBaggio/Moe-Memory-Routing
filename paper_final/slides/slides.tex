@@ -1,0 +1,429 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,decorations.pathreplacing}
+\graphicspath{{../figuras/}}
+
+% ---------- estilo ----------
+\definecolor{azul}{HTML}{1F3A5F}
+\definecolor{acento}{HTML}{E07A2E}
+\definecolor{verde}{HTML}{2E8B57}
+\definecolor{cinza}{HTML}{6B7280}
+\definecolor{claro}{HTML}{F3F4F6}
+\definecolor{quente}{HTML}{D9534F}
+\definecolor{morno}{HTML}{F0AD4E}
+\definecolor{frio}{HTML}{5B9BD5}
+\usefonttheme{professionalfonts}
+\setbeamertemplate{navigation symbols}{}
+\setbeamercolor{normal text}{fg=black!85}
+\setbeamercolor{structure}{fg=azul}
+\setbeamercolor{alerted text}{fg=acento}
+\setbeamercolor{frametitle}{fg=white,bg=azul}
+\setbeamerfont{frametitle}{series=\bfseries,size=\large}
+\setbeamertemplate{frametitle}{%
+  \nointerlineskip
+  \begin{beamercolorbox}[wd=\paperwidth,ht=2.4ex,dp=1.2ex,leftskip=1em]{frametitle}
+    \insertframetitle
+  \end{beamercolorbox}
+  \vspace{-0.2ex}\hbox to \paperwidth{\color{acento}\leaders\hrule height 2pt\hfill}}
+\setbeamertemplate{footline}{%
+  \hbox to \paperwidth{\hspace{1em}\color{cinza}\tiny Roteamento consciente de memória em MoE \hfill \insertframenumber/\inserttotalframenumber\hspace{1em}}\vspace{1.2ex}}
+\setbeamertemplate{itemize item}{\color{acento}$\blacktriangleright$}
+\setbeamertemplate{itemize subitem}{\color{cinza}--}
+\setbeamercolor{block title}{fg=white,bg=azul}
+\setbeamercolor{block body}{bg=claro}
+\setbeamertemplate{blocks}[rounded]
+\newcommand{\bignum}[2]{{\color{#1}\fontsize{26}{28}\selectfont\bfseries #2}}
+\newcommand{\midnum}[2]{{\color{#1}\fontsize{19}{22}\selectfont\bfseries #2}}
+\newcommand{\nota}[1]{{\color{cinza}\footnotesize #1}}
+\newcommand{\caixa}[2][azul]{\tikz[baseline=(b.base)]\node[draw=#1,line width=1pt,rounded corners=4pt,inner sep=5pt,fill=#1!7](b){#2};}
+
+\title{Roteamento consciente de memória\\em \textit{Mixture of Experts}}
+\subtitle{Do MoE emulado ao Qwen3-30B-A3B com \textit{offload} em SSD numa GTX 1060}
+\author{João Vitor Baggio \and Eric D Arriaga \and Taylor Souza Frutuoso da Costa}
+\institute{Aprendizado Profundo (AGL11157) -- Instituto de Informática, UFRGS}
+\date{03/12/2026}
+
+\begin{document}
+
+% ---------- 1 ----------
+{\setbeamertemplate{footline}{}
+\begin{frame}
+\begin{tikzpicture}[remember picture,overlay]
+  \fill[azul] (current page.north west) rectangle ([yshift=-4.3cm]current page.north east);
+  \fill[acento] ([yshift=-4.3cm]current page.north west) rectangle ([yshift=-4.42cm]current page.north east);
+  \node[anchor=west,text=white,font=\LARGE\bfseries,align=left] at ([xshift=1cm,yshift=-1.8cm]current page.north west)
+    {Roteamento consciente de memória\\em \textit{Mixture of Experts}};
+  \node[anchor=west,text=white!85,font=\normalsize,align=left] at ([xshift=1cm,yshift=-3.5cm]current page.north west)
+    {Do MoE emulado ao Qwen3-30B-A3B com \textit{offload} em SSD numa GTX 1060};
+  \node[anchor=west,align=left,font=\normalsize] at ([xshift=1cm,yshift=-5.6cm]current page.north west)
+    {\textbf{João Vitor Baggio} \quad \textbf{Eric D Arriaga} \quad \textbf{Taylor Souza Frutuoso da Costa}\\[4pt]
+     {\color{cinza}Aprendizado Profundo (AGL11157) -- UFRGS -- 03/12/2026}};
+  \node[anchor=west,font=\small\ttfamily,text=azul] at ([xshift=1cm,yshift=-7.4cm]current page.north west)
+    {github.com/JoaoVitorBaggio/Moe-Memory-Routing};
+  \foreach \i/\c in {0/quente,1/morno,2/frio}{
+    \fill[\c] ([xshift=-2.4cm+\i*0.7cm,yshift=1.2cm]current page.south east) circle (0.22);}
+\end{tikzpicture}
+\end{frame}}
+
+% ---------- 2 ----------
+\begin{frame}{O problema: em MoE, o gargalo é a memória}
+\begin{columns}[T]
+\column{0.5\textwidth}
+\begin{itemize}
+\item O MoE \alert{calcula pouco} por token\ldots
+\item \ldots mas precisa \alert{guardar todos} os experts
+\end{itemize}
+\vspace{6pt}
+\begin{center}
+\begin{tabular}{ccc}
+\bignum{acento}{61 GB} & {\color{cinza}vs} & \bignum{azul}{22 GB}\\
+\nota{Qwen3-30B-A3B (bf16)} & & \nota{RAM 16 + VRAM 6}
+\end{tabular}
+\end{center}
+\vspace{6pt}
+\begin{itemize}
+\item SSD: $\sim$0,7--0,8 GB/s sustentado
+\item Trazer \textbf{um} expert do SSD: $\sim$10--13 ms
+\end{itemize}
+\column{0.5\textwidth}
+\centering
+\begin{tikzpicture}[lvl/.style={draw=none,rounded corners=3pt,minimum height=0.95cm,text=white,font=\bfseries}]
+  \node[lvl,fill=quente,minimum width=2.2cm] (v) at (0,2.4) {VRAM 6 GB};
+  \node[lvl,fill=morno,minimum width=3.3cm] (r) at (0,1.2) {RAM 16 GB};
+  \node[lvl,fill=frio,minimum width=4.4cm] (s) at (0,0) {SSD (modelo inteiro)};
+  \node[right=0.25cm of v,font=\small] {custo \textbf{1}};
+  \node[right=0.25cm of r,font=\small] {custo \textbf{10}};
+  \node[right=0.25cm of s,font=\small] {custo \textbf{20}};
+  \draw[-{Latex},thick,cinza] (-2.7,0) -- node[left,rotate=90,anchor=south,font=\scriptsize]{mais rápido} (-2.7,2.4);
+\end{tikzpicture}\\[4pt]
+\nota{Custos relativos usados na fase 1}
+\end{columns}
+\end{frame}
+
+% ---------- 3 ----------
+\begin{frame}{Hipótese}
+\begin{center}
+\caixa[azul]{\parbox{0.8\textwidth}{\centering\large
+Um roteador que \textbf{conhece a hierarquia de memória} reduz o tráfego de experts \textbf{sem degradar a qualidade}, viabilizando MoE em hardware pequeno.}}
+\end{center}
+\vspace{10pt}
+\begin{columns}[T]
+\column{0.46\textwidth}
+\begin{block}{Fase 1 -- emulada}
+\small MoE pequeno, 32 experts\\ custo de memória \textbf{na loss} ($\lambda$)\\ ambiente controlado, 3 sementes
+\end{block}
+\column{0.46\textwidth}
+\begin{block}{Fase 2 -- modelo real}
+\small Qwen3-30B-A3B, \textit{offload} físico\\ roteador LSTM que \textbf{decide antes}\\ o checkpoint não cabe em RAM+VRAM
+\end{block}
+\end{columns}
+\vspace{6pt}
+\centering\nota{Métricas: perplexidade (PPL), trocas, bytes, latência e tempo por passo}
+\end{frame}
+
+% ---------- 4 ----------
+\begin{frame}{Fase 1: o roteador paga pela memória}
+\begin{columns}[c]
+\column{0.52\textwidth}
+\begin{center}
+\caixa[acento]{$L = L_{\text{tarefa}} + \alert{\lambda}\, C_{\text{mem}} + \beta\, L_{\text{balanço}}$}
+\end{center}
+\begin{itemize}\small
+\item $C_{\text{mem}}$: custo \textbf{esperado} de acesso sob o softmax (custos 1/10/20)
+\item $\lambda \in \{0;\ 0{,}5;\ 1\}$, $\beta = 0{,}01$ fixo
+\item 32 experts, $k=2$, $\sim$48 M parâmetros, WikiText-2
+\item Teto de \textbf{8 experts quentes} (LRU), 3 sementes
+\item Baselines: $\lambda=0$ (= LRU) e \textbf{denso} 16 M
+\end{itemize}
+\column{0.46\textwidth}
+\centering
+\begin{tikzpicture}[e/.style={circle,minimum size=0.42cm,inner sep=0pt,draw=white}]
+  \node[draw=azul,fill=azul!10,rounded corners,minimum width=2.2cm,minimum height=0.7cm,font=\small\bfseries] (g) at (0,2.3) {roteador};
+  \node[font=\scriptsize,cinza] at (0,3.0) {token};
+  \draw[-{Latex}] (0,2.85) -- (g);
+  \foreach \i in {0,...,7}{\node[e,fill=quente] (q\i) at (-2.1+\i*0.6,0.9) {};}
+  \foreach \i in {0,...,7}{\node[e,fill=morno] at (-2.1+\i*0.6,0.3) {};}
+  \foreach \i in {0,...,7}{\node[e,fill=frio] at (-2.1+\i*0.6,-0.3) {};}
+  \foreach \i in {0,...,7}{\node[e,fill=frio] at (-2.1+\i*0.6,-0.9) {};}
+  \draw[-{Latex},thick,acento] (g) -- (q2);
+  \draw[-{Latex},thick,acento] (g) -- (q5);
+  \node[right,font=\scriptsize] at (2.6,0.9) {quente (8)};
+  \node[right,font=\scriptsize] at (2.6,0.3) {morno};
+  \node[right,font=\scriptsize] at (2.6,-0.6) {frio};
+\end{tikzpicture}\\[2pt]
+\nota{O roteador também \textbf{vê o nível} de cada expert}
+\end{columns}
+\end{frame}
+
+% ---------- 5 ----------
+\begin{frame}{Fase 1: menos trocas, sem perder qualidade}
+\begin{columns}[c]
+\column{0.42\textwidth}
+\small PPL de teste (média $\pm$ dp, 3 sementes)\\[4pt]
+\begin{tabular}{lr}
+$\lambda=0$ & \textbf{351,06} $\pm$ 0,81\\
+$\lambda=0{,}5$ & \textbf{\color{verde}333,42} $\pm$ 4,40\\
+$\lambda=1$ & \textbf{\color{verde}333,78} $\pm$ 3,15
+\end{tabular}\\[10pt]
+Trocas no teste: \textbf{13,9--15,9 mil} $\to$ \textbf{\color{verde}5,2--9,7 mil}\\[4pt]
+Latência p50: \textbf{82--90 ms} $\to$ \textbf{\color{verde}45--60 ms}\\[8pt]
+\nota{O \textit{proxy} acompanha o emulador: Pearson 0,970 (bytes), 0,934 (trocas)}
+\column{0.56\textwidth}
+\centering\includegraphics[width=\linewidth]{fase1_ppl_swaps.pdf}
+\end{columns}
+\end{frame}
+
+% ---------- 6 ----------
+\begin{frame}{Fase 1: o preço é a concentração do roteamento}
+\centering\includegraphics[width=0.82\linewidth]{fase1_treino.pdf}\\[0pt]
+\begin{columns}[T]
+\column{0.32\textwidth}\centering
+\midnum{acento}{3,03 $\to$ 2,24}\\ \nota{entropia final ($\lambda$=0 $\to$ 1)\\ $\ln 8 \approx 2{,}08$}
+\column{0.32\textwidth}\centering
+\midnum{acento}{$C_{\text{mem}}\approx 1$}\\ \nota{quase toda a massa na VRAM}
+\column{0.32\textwidth}\centering
+\midnum{azul}{66 vs 19}\\ \nota{trocas por passo de treino\\ ($\lambda$=0 vs 1)}
+\end{columns}
+\vspace{2pt}
+\centering\small $\lambda$ alto \alert{concentra} (``oligopólio'' dos quentes) \quad$\leftrightarrow$\quad $\lambda$ baixo \alert{troca demais}
+\end{frame}
+
+% ---------- 7 ----------
+\begin{frame}{Fase 1: leitura honesta}
+\begin{columns}[c]
+\column{0.5\textwidth}
+\centering
+\small\begin{tabular}{lcc}
+\toprule
+ & PPL teste & p50 (ms)\\
+\midrule
+MoE $\lambda=1$ & 330--336 & $\sim$45\\
+MoE $\lambda=0$ & 350--352 & 82--90\\
+\textbf{Denso 16 M} & \textbf{\color{verde}318--339} & \textbf{\color{verde}$\sim$12,5}\\
+\bottomrule
+\end{tabular}\\[6pt]
+\nota{Denso nas 3 sementes: 339,05 / 318,16 / 327,09}
+\column{0.48\textwidth}
+\begin{itemize}
+\item Nesta escala, o \textbf{denso vence}
+\item A fase 1 é um \alert{teste de mecanismo}: o roteador \textbf{reage} ao custo de memória?\quad\textbf{Sim.}
+\item O teto de 8 quentes é \textbf{artificial}: o modelo cabe na GPU
+\end{itemize}
+\vspace{6pt}
+\caixa[acento]{\parbox{0.88\linewidth}{\centering\small Próximo passo: um modelo que \textbf{realmente não cabe}}}
+\end{columns}
+\end{frame}
+
+% ---------- 8 ----------
+\begin{frame}{Fase 2: o modelo real}
+\begin{columns}[c]
+\column{0.48\textwidth}
+\textbf{Qwen3-30B-A3B}
+\begin{itemize}\small
+\item 48 camadas $\times$ 128 experts, top-8
+\item \textbf{6.144 experts}, corpos somam 54 GiB
+\item Experts no \textbf{SSD}; atenção e embeddings residentes
+\item SSD $\to$ RAM ($\sim$1.400 experts) $\to$ VRAM
+\end{itemize}
+\column{0.5\textwidth}
+\centering
+\bignum{acento}{384}\ \ {\color{cinza}experts por token}\\[2pt]
+{\color{cinza}vs}\\[2pt]
+\bignum{azul}{5--6}\ \ {\color{cinza}novos por token do SSD}\\[10pt]
+\nota{Orçamento medido na GTX 1060 ($t_{tok}\sim$68 ms, 10--13 ms por expert)}
+\end{columns}
+\vspace{10pt}
+\centering\caixa[azul]{\small Quem decide \textbf{tarde} espera o SSD. A saída é decidir \textbf{antes}.}
+\end{frame}
+
+% ---------- 9 ----------
+\begin{frame}{Gate original vs roteador LSTM antecipado}
+\centering
+\resizebox{0.96\linewidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm,
+  tok/.style={draw=cinza,fill=white,rounded corners=2pt,minimum width=1.5cm,minimum height=0.55cm,inner xsep=0pt,outer sep=0pt,font=\scriptsize},
+  esp/.style={fill=quente!80,text=white,font=\tiny,minimum width=1.6cm,minimum height=0.55cm,inner xsep=0pt,outer sep=0pt},
+  lb/.style={font=\small\bfseries,anchor=east}]
+  % linha 1: gate (token e espera colados, sem vao)
+  \node[lb,text=quente] at (-0.3,1.6) {Gate original};
+  \foreach \i/\t in {0/$t$,1/$t{+}1$,2/$t{+}2$,3/$t{+}3$}{
+    \node[esp] at (0.8+\i*3.1+1.55,1.6) {espera SSD};
+    \node[tok] (a\i) at (0.8+\i*3.1,1.6) {token \t};}
+  % linha 2: LSTM (tokens em sequencia, sem espera)
+  \node[lb,text=verde] at (-0.3,0) {LSTM antecipado};
+  \foreach \i/\t in {0/$t$,1/$t{+}1$,2/$t{+}2$,3/$t{+}3$,4/$t{+}4$,5/$t{+}5$,6/$t{+}6$,7/$t{+}7$}{\node[tok,draw=verde] (b\i) at (0.8+\i*1.55,0) {token \t};}
+  \foreach \i in {0,1}{
+    \draw[-{Latex},thick,verde] (b\i.south) to[bend right=30] node[below,font=\tiny]{\textit{prefetch}} (b\the\numexpr\i+2\relax.south);}
+  \node[font=\tiny\itshape,verde,anchor=north east] at (b7.south east) {sem espera pelo SSD};
+  \node[font=\scriptsize,cinza,align=center] at (5.2,-2.1) {Decide os experts de $t{+}L$ lendo só os tokens até $t$\quad ($L_2\approx3$: SSD$\to$RAM;\ $L_1\approx1$: RAM$\to$VRAM)};
+\end{tikzpicture}}
+\vspace{6pt}
+\begin{itemize}\small
+\item Treino: \textbf{LoRA} (rank 4) nos experts + LSTM; base congelada; 1.000 passos
+\item $k_1=4$ experts por camada, $b_2=5$ novos por token
+\end{itemize}
+\end{frame}
+
+% ---------- 10 ----------
+\begin{frame}{Fase 2: velocidade de treino}
+\begin{columns}[c]
+\column{0.5\textwidth}\centering
+{\color{cinza}\small gate original (top-4)}\\
+\bignum{quente}{$\sim$320 s}\\{\color{cinza}\small por passo}\\[14pt]
+{\color{cinza}\small LSTM antecipado}\\
+\bignum{verde}{3,29 s}\\{\color{cinza}\small por passo (média)}
+\column{0.48\textwidth}
+\begin{itemize}
+\item \textbf{Duas ordens de grandeza}
+\item 1.000 passos em $\sim$55 min
+\item Pico de VRAM: 4,6 GiB
+\item 30 B treinando numa GPU de \textbf{6 GB}
+\end{itemize}
+\vspace{6pt}
+\nota{Profiling: o gargalo inicial era o \textit{backward} da LoRA (87,7\% das amostras), não o SSD (11,0\%).\\
+$\sim$320 s: corrida do gate interrompida após $\sim$13 passos ($\sim$3.300--3.800 leituras/passo); valor aproximado.}
+\end{columns}
+\end{frame}
+
+% ---------- 11 ----------
+\begin{frame}{Fase 2: qualidade de linguagem}
+\centering\includegraphics[width=0.96\linewidth]{fase2_lstm.pdf}\\[4pt]
+\begin{columns}[c]
+\column{0.45\textwidth}\centering
+\small\begin{tabular}{lcc}
+\toprule
+PPL & ctx 32 & ctx 128\\
+\midrule
+validação & 512,68 & 412,23\\
+teste & 586,73 & \textbf{518,39}\\
+\bottomrule
+\end{tabular}
+\column{0.5\textwidth}
+\small
+\begin{itemize}
+\item 28.014 (passo 0) $\to$ faixa 450--560
+\item Estabiliza a partir do passo $\sim$800
+\item A antecipação \textbf{não preservou} a qualidade
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ---------- 12 ----------
+\begin{frame}{Fase 2: o LSTM ficou quase uniforme}
+\begin{columns}[c]
+\column{0.5\textwidth}\centering
+{\color{cinza}\small entropia do LSTM (128 experts)}\\
+\midnum{azul}{4,8520 $\to$ 4,8471}\\
+\nota{uniforme: $\ln 128 = 4{,}8520$}\\[14pt]
+{\color{cinza}\small pesos nos 4 experts quentes}\\
+\midnum{azul}{1,3863 $\to$ 1,3644}\\
+\nota{uniforme: $\ln 4 = 1{,}3863$}
+\column{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+  \foreach \i/\hh in {0/1.0,1/1.03,2/0.99,3/1.02,4/1.01,5/0.98,6/1.04,7/1.0,8/1.02,9/0.99,10/1.01,11/1.03,12/1.0,13/0.98,14/1.02,15/1.01}{\fill[azul!60] (\i*0.28,0) rectangle ++(0.2,\hh);}
+  \node[font=\scriptsize,cinza] at (2.1,-0.35) {scores do LSTM: quase todos iguais};
+\end{tikzpicture}
+\vspace{8pt}
+\begin{itemize}\small
+\item O roteador escolhe, mas \textbf{quase não discrimina}
+\item Gradiente que chega ao LSTM: $3{,}4\times10^{-4} \to 2{,}0\times10^{-3}$
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ---------- 13 ----------
+\begin{frame}{Discussão: por que antecipar não basta?}
+\begin{columns}[c]
+\column{0.55\textwidth}
+\begin{itemize}
+\item \textbf{Mixtral} (Jiang et al., 2024): experts se especializam em \alert{sintaxe}, não em temas
+\item O gate decide com o \textbf{estado refinado} da camada anterior
+\item O LSTM antecipa só com \textbf{tokens} e informação mais antiga
+\end{itemize}
+\vspace{6pt}
+\caixa[acento]{\parbox{0.9\linewidth}{\small \textbf{Hipótese:} experts granulares exigem decisões finas que um roteador antecipado, que só vê tokens, não consegue tomar. A entropia quase uniforme é compatível.}}
+\column{0.42\textwidth}
+\centering
+\begin{tikzpicture}[n/.style={draw,rounded corners=3pt,font=\scriptsize,minimum width=2.6cm,minimum height=0.6cm,align=center}]
+  \node[n,fill=claro] (h) at (0,2) {estado da camada $\ell-1$};
+  \node[n,fill=quente!20] (g) at (0,0.9) {gate original};
+  \node[n,fill=claro] (t) at (0,-0.4) {só tokens até $t$};
+  \node[n,fill=verde!20] (l) at (0,-1.5) {LSTM antecipado};
+  \draw[-{Latex},thick] (h) -- node[right,font=\tiny]{preciso} (g);
+  \draw[-{Latex},thick] (t) -- node[right,font=\tiny]{cedo} (l);
+\end{tikzpicture}
+\end{columns}
+\vspace{6pt}
+\nota{Fatores não isolados: $k_1=4$ (metade do top-8), LoRA rank 4, contexto curto (32/128), gradiente pequeno no LSTM}
+\end{frame}
+
+% ---------- 14 ----------
+\begin{frame}{Limitações}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{Fase 1}
+\begin{itemize}\small
+\item Teto de memória \textbf{artificial} (o modelo cabe na GPU)
+\item Sem $\lambda$ intermediários (ex.: 0,1)
+\item $\beta=0{,}01$ fixo: sem grid $\lambda\times\beta$
+\item Nesta escala, o denso é melhor
+\end{itemize}
+\column{0.48\textwidth}
+\textbf{Fase 2}
+\begin{itemize}\small
+\item Sem baselines nas mesmas janelas: gate original, densos Qwen3-1.7B/4B
+\item $\sim$320 s/passo aproximado (log não preservado)
+\item Contexto curto; uma semente; 1.000 passos
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ---------- 15 ----------
+\begin{frame}{Trabalhos futuros: um banco de experts escolhidos antes}
+\begin{columns}[c]
+\column{0.5\textwidth}
+\small
+Não usar o LSTM \textbf{no lugar} do gate para escolher entre experts finos. \textbf{Manter} o gate original para a maioria dos experts e \textbf{somar} alguns \textit{slots} escolhidos com antecedência num \alert{banco grande de experts pequenos} (milhares), guardado no SSD e trazido por \textit{prefetch}: o regime em que o LSTM funcionou.\\[8pt]
+\nota{Inspiração: PEER -- \textit{Mixture of a Million Experts} (He, 2024); \textit{Memory Layers at Scale} (Meta, 2024)}
+\column{0.48\textwidth}
+\centering
+\begin{tikzpicture}[e/.style={circle,minimum size=0.3cm,inner sep=0pt}]
+  \node[draw=quente,fill=quente!15,rounded corners,minimum width=2cm,font=\scriptsize] (g) at (-1.3,2.2) {gate original};
+  \node[draw=verde,fill=verde!15,rounded corners,minimum width=2cm,font=\scriptsize] (l) at (1.4,2.2) {LSTM antecipado};
+  \foreach \i in {0,...,3}{\node[e,fill=quente] (x\i) at (-2.0+\i*0.45,1.1) {};}
+  \node[e,fill=verde] (y) at (0.2,1.1) {};
+  \draw[-{Latex}] (g) -- (-1.3,1.3);
+  \draw[draw=frio,rounded corners,fill=frio!10] (-1.0,-1.5) rectangle (3.2,0.2);
+  \foreach \i in {0,...,13}{\foreach \j in {0,...,3}{\node[e,fill=frio!70,minimum size=0.16cm] at (-0.8+\i*0.28,-1.25+\j*0.4) {};}}
+  \node[font=\scriptsize,frio!60!black] at (1.1,-1.8) {banco no SSD (milhares)};
+  \draw[-{Latex},thick,verde] (l) -- (2.2,0.25);
+  \draw[-{Latex},thick,verde,dashed] (1.6,0.2) to[bend left] node[left,font=\tiny]{\textit{prefetch}} (y);
+\end{tikzpicture}
+\end{columns}
+\end{frame}
+
+% ---------- 16 ----------
+\begin{frame}{Conclusão}
+\begin{columns}[T]
+\column{0.32\textwidth}\centering
+\caixa[verde]{\parbox{0.9\linewidth}{\centering\small\textbf{Fase 1}\\ o roteador reage ao custo: menos trocas sem perder PPL\\ \nota{(mecanismo confirmado)}}}
+\column{0.32\textwidth}\centering
+\caixa[verde]{\parbox{0.9\linewidth}{\centering\small\textbf{Fase 2 -- sistema}\\ antecipar resolve o I/O:\\ $\sim$320 s $\to$ 3,29 s/passo\\ \nota{(confirmado)}}}
+\column{0.32\textwidth}\centering
+\caixa[acento]{\parbox{0.9\linewidth}{\centering\small\textbf{Fase 2 -- qualidade}\\ só tokens não substitui o gate:\\ PPL teste 518,39\\ \nota{(não se sustentou nesta configuração)}}}
+\end{columns}
+\vspace{16pt}
+\begin{center}
+\large Obrigado!\\[6pt]
+\small\texttt{github.com/JoaoVitorBaggio/Moe-Memory-Routing}\\
+\texttt{huggingface.co/jvbaggio/qwen3-30b-a3b-lstm-prefetch-router}
+\end{center}
+\end{frame}
+
+\end{document}

@@ -1,0 +1,15 @@
+Entrega do grupo - Aprendizado Profundo (AGL11157), UFRGS, 2026/2
+Projeto: Roteamento consciente de memória em Mixture of Experts
+Integrantes: João Vitor Baggio, Eric D Arriaga, Taylor Souza Frutuoso da Costa
+
+Conteúdo deste zip:
+  artigo.pdf / artigo.tex   - artigo científico (pdflatex duas vezes)
+  figuras/                  - figuras do artigo e dos slides (gerar_figuras.py as recria a partir dos logs)
+  slides/slides.pdf / .tex  - apresentação (Beamer, 16:9)
+  codigo/                   - cópia de src/, scripts/, configs/, README.md e pyproject.toml do repositório
+
+Código e dados completos (incluindo experiments/, results/, docs/ e o histórico):
+  https://github.com/JoaoVitorBaggio/Moe-Memory-Routing
+Pesos da fase 2 (LoRA + roteador LSTM):
+  https://huggingface.co/jvbaggio/qwen3-30b-a3b-lstm-prefetch-router
+Os logs brutos de treino (outputs/) e o store do Qwen3-30B-A3B (~57 GB) não entram no zip por tamanho.

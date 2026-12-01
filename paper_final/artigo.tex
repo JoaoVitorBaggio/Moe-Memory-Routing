@@ -1,0 +1,244 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\IfFileExists{xurl.sty}{\usepackage{xurl}}{\def\UrlBreaks{\do\/\do-\do\_\do.\do=\do a\do e\do i\do o\do r\do s\do t}}
+\sloppy
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+\title{Roteamento consciente de memória em \textit{Mixture of Experts}:\\
+do MoE emulado ao Qwen3-30B-A3B com \textit{offload} em SSD numa GPU de 6\,GB}
+\author{João Vítor Baggio \and Eric D Arriaga \and Taylor Souza Frutuoso da Costa\\[4pt]
+\small Instituto de Informática, Universidade Federal do Rio Grande do Sul (UFRGS)\\
+\small AGL11157 / INF01219 -- Aprendizado Profundo, 2026/2}
+\date{30 de novembro de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Modelos \textit{Mixture of Experts} (MoE) calculam só uma fração dos parâmetros por token, mas o tempo real depende de \emph{onde} cada expert está guardado. Investigamos a hipótese de que um roteamento consciente da hierarquia de memória VRAM/RAM/SSD permite treinar e executar MoE em hardware pequeno (GTX 1060 6\,GB, 16\,GB de RAM, NVMe com leitura sustentada de cerca de 0,7--0,8\,GB/s). Na \textbf{fase 1}, num MoE de 32 experts com níveis de memória emulados e treinado no WikiText-2, acrescentamos à loss do roteador um custo diferenciável de memória e troca, ponderado por $\lambda$. Em três sementes, $\lambda>0$ reduziu as trocas de experts no hold-out de 13,9--15,9 mil para 5,2--9,7 mil e a latência p50 de cerca de 82--90\,ms para 45--60\,ms. A perplexidade de teste não piorou: foi de $351{,}06\pm0{,}81$ ($\lambda=0$) para $333{,}42\pm4{,}40$ ($\lambda=0{,}5$) e $333{,}78\pm3{,}15$ ($\lambda=1$). Em contrapartida, o roteador concentra a massa nos experts já quentes: a entropia final cai de 3,03 para 2,24 e o custo médio fica no mínimo do nível quente. Na \textbf{fase 2} levamos a ideia a um modelo real que não cabe em RAM+VRAM, o Qwen3-30B-A3B (48 camadas, 128 experts, top-8, cerca de 61\,GB). Substituímos o gate por um roteador LSTM que lê só tokens e decide com antecedência quais experts trazer do SSD, e treinamos LoRA nos experts. O passo de treino caiu para cerca de 3,3\,s, contra cerca de 320\,s observados (valor aproximado) numa tentativa interrompida de treinar o gate original sob o mesmo \textit{offload}. A qualidade, porém, não foi preservada: a PPL de teste ficou em 518,39 (contexto 128) após 1.000 passos. A hipótese é confirmada no ambiente emulado e confirmada apenas em parte no modelo real: a antecipação resolve o gargalo de I/O, mas um roteador que só vê tokens não consegue tomar, no lugar do gate original, as decisões finas que ele toma. Discutimos esse resultado à luz da especialização sintática dos experts relatada no Mixtral.
+\end{abstract}
+
+\noindent\textbf{Código e dados:} \url{https://github.com/JoaoVitorBaggio/Moe-Memory-Routing}\\
+\textbf{Pesos da fase 2 (LoRA + roteador LSTM):} \url{https://huggingface.co/jvbaggio/qwen3-30b-a3b-lstm-prefetch-router}
+
+\section{Introdução}
+
+Modelos MoE~\cite{shazeer2017,fedus2022} escalam a capacidade sem escalar o custo por token: cada token passa por $k$ dos $E$ experts de cada camada. Em hardware de consumidor, o gargalo deixa de ser a aritmética e passa a ser a memória. Um MoE moderno como o Qwen3-30B-A3B~\cite{qwen3} tem cerca de 3\,B de parâmetros ativos por token, mas o checkpoint em bf16 ocupa cerca de 61\,GB, mais do que os 22\,GB somados de RAM e VRAM da máquina deste trabalho. Trabalhos de \textit{offload}~\cite{eliseev2023,alizadeh2023,song2023,hwang2024pregated} mostram que é possível executar esses modelos trazendo experts sob demanda. Eles atuam, porém, no \emph{serving}, com o roteador já treinado.
+
+Este trabalho pergunta se o próprio roteador pode aprender a respeitar a hierarquia de memória. A hipótese de pesquisa é:
+
+\begin{quote}
+\textbf{H:} um roteador treinado com conhecimento da hierarquia VRAM/RAM/SSD, seja penalizando o custo de memória na loss, seja antecipando quais experts trazer, reduz o tráfego de experts (trocas, bytes e tempo) sem degradar de forma relevante a qualidade de modelagem de linguagem. Com isso, torna viável treinar e executar MoE em hardware pequeno.
+\end{quote}
+
+Avaliamos H em dois cenários:
+\begin{enumerate}
+\item \textbf{Fase 1, MoE emulado.} Um MoE pequeno (32 experts, $k=2$) em que os níveis de memória são emulados sob um teto artificial de 8 experts quentes. Variamos o peso $\lambda$ do custo de memória e medimos perplexidade (PPL), trocas, bytes movidos e latência de parede na GTX 1060.
+\item \textbf{Fase 2, modelo real.} O Qwen3-30B-A3B com \textit{offload} físico SSD$\rightarrow$RAM$\rightarrow$VRAM e um roteador LSTM antecipado treinado com LoRA. Medimos tempo por passo de treino e PPL no WikiText-2.
+\end{enumerate}
+
+As contribuições são: (i)~um emulador de três níveis com um \textit{proxy} diferenciável de custo de memória cuja correlação com a contagem real de trocas foi verificada; (ii)~evidência, em três sementes, de que penalizar o custo de memória reduz trocas e latência sem piorar a PPL no MoE emulado, ao preço de concentrar o roteamento; (iii)~um pipeline completo de treino LoRA de um MoE de 30\,B numa GPU de 6\,GB, com o checkpoint no SSD e um passo de cerca de 3,3\,s; (iv)~um resultado negativo bem caracterizado: o roteador que só vê tokens não preserva a qualidade, com hipóteses explicativas e um caminho de continuação.
+
+\section{Trabalhos relacionados}
+
+\paragraph{MoE e balanceamento.} O MoE com gate esparso de Shazeer et al.~\cite{shazeer2017} e o Switch Transformer~\cite{fedus2022} introduziram o roteamento top-$k$ e a loss auxiliar de balanceamento $E\sum_e f_e P_e$, que evita o colapso do roteamento em poucos experts. Usamos essa loss na fase 1. O Mixtral~\cite{jiang2024mixtral} e o OLMoE~\cite{muennighoff2024olmoe} são MoE abertos de referência. A análise de roteamento do Mixtral mostra que os experts não se especializam por domínio (matemática, código, biologia), mas por padrões sintáticos e superficiais, como tokens de indentação ou \texttt{self} em Python, com tokens consecutivos frequentemente indo para o mesmo expert~\cite{jiang2024mixtral}. Esse achado é central na nossa discussão da fase 2.
+
+\paragraph{\textit{Offload} de MoE e de LLMs.} Eliseev e Mazur~\cite{eliseev2023} executam o Mixtral em GPUs de consumidor com cache LRU de experts e carregamento especulativo. O \textit{LLM in a flash}~\cite{alizadeh2023} e o PowerInfer~\cite{song2023} exploram a esparsidade para manter só parte dos pesos na memória rápida. O Pre-gated MoE~\cite{hwang2024pregated} antecipa o gate da camada seguinte a partir do estado oculto da camada atual. Nosso trabalho difere em dois pontos. Na fase 1, o custo de memória entra no \emph{treino} do roteador, e não só na política de cache. Na fase 2, o roteador antecipado lê \emph{apenas tokens}, de modo que uma única recorrência serve aos dois horizontes de memória (SSD$\rightarrow$RAM e RAM$\rightarrow$VRAM) sem depender do estado interno da rede.
+
+\paragraph{Bancos grandes de experts pequenos.} O PEER~\cite{he2024peer} recupera experts minúsculos de um banco com mais de um milhão de entradas, e as \textit{memory layers} da Meta~\cite{berges2024memory} usam tabelas chave-valor treináveis em escala. Esses trabalhos inspiram a extensão que propomos na Seção~\ref{sec:conclusao}.
+
+\paragraph{Adaptação eficiente.} Usamos LoRA~\cite{hu2021lora} para adaptar os experts do Qwen3-30B-A3B ao novo roteador sem atualizar os pesos base.
+
+\section{Metodologia}
+
+\subsection{Fase 1: roteador com custo de memória num MoE emulado}
+
+\paragraph{Modelo.} Transformer de 4 camadas, $d_{model}=256$, 4 cabeças, contexto 256, tokenizer GPT-2, fp32 e \texttt{lm\_head} amarrado, com cerca de 48\,M de parâmetros. Todo FFN é um MoE com $E=32$ experts e $k=2$.
+
+\paragraph{Emulador de memória.} Cada expert ocupa um nível emulado: quente (``VRAM''), morno (``RAM'') ou frio (``SSD''). O orçamento de referência é $B=25\%$ de $E$, ou seja, 8 de 32 experts quentes. É um teto \emph{artificial}, porque o modelo inteiro cabe na GTX 1060. A política de residência é LRU, aplicada por batch. O roteador recebe o nível atual $\ell(e)$ de cada expert como entrada.
+
+\paragraph{Função de custo.} A loss de treino é
+\begin{equation}
+L = L_{tarefa} + \lambda\, C_{mem} + \beta\, L_{balan\c{c}o},
+\end{equation}
+em que $L_{tarefa}$ é a entropia cruzada do próximo token e $L_{balan\c{c}o}$ é a loss de balanceamento do Switch~\cite{fedus2022}, com $\beta=0{,}01$. $C_{mem}$ é o custo esperado de acesso sob o softmax do roteador:
+\begin{equation}
+C_{acesso} \approx \frac{1}{T}\sum_t\sum_e p(t,e)\, c(\ell(e)),
+\end{equation}
+mais um termo esperado de troca com penalidade $w(a,b)=|c(b)-c(a)|$. Os custos relativos são $c=(1, 10, 20)$ para VRAM/RAM/SSD. Treinamos um modelo por valor de $\lambda\in\{0;\,0{,}5;\,1\}$. O ponto $\lambda=0$ é o baseline MoE top-$k$ sem custo de memória, mas ainda com $L_{balan\c{c}o}$.
+
+\paragraph{Baselines.} (1)~MoE top-$k$ com $\lambda=0$; (2)~MoE com LRU de experts, que no código reutiliza o mesmo emulador e o mesmo checkpoint de $\lambda=0$; (3)~LM denso com parâmetros ativos comparáveis (16.090.880 parâmetros, $d_{ff}=1024$), sem roteador nem trocas; (4)~nossa proposta, com $\lambda>0$.
+
+\paragraph{Protocolo.} Uma época do split \texttt{train} do WikiText-2~\cite{merity2016} (2.391.808 tokens), com batch 4 e \texttt{seq\_len} 256, totalizando 2.336 passos por corrida, em três sementes (0, 1 e 2). O TinyStories foi usado apenas como corpus de desenvolvimento. Métricas no hold-out (\texttt{valid} e \texttt{test}): PPL, trocas, bytes movidos pelo emulador e latência de parede p50/p95 do forward na GTX 1060. Também medimos uma dose--resposta do orçamento na avaliação (0,5$\times$, 1$\times$ e 2$\times B$, sem retreino), a correlação entre o \textit{proxy} $C_{mem}$ e as trocas contadas pelo emulador, e a entropia do roteador como diagnóstico de colapso.
+
+\subsection{Fase 2: roteador LSTM antecipado no Qwen3-30B-A3B}
+
+\paragraph{Motivação.} Na fase 1 o teto de memória é emulado e o modelo inteiro cabe na GPU, então o I/O real não é estressado. Na fase 2 o alvo é um checkpoint que \emph{não cabe} em RAM+VRAM.
+
+\paragraph{Modelo e hardware.} Qwen3-30B-A3B~\cite{qwen3}: 48 camadas, 128 experts por camada, 8 executados por token por camada, $hidden=2048$ e intermediário do expert 768. Cada expert SwiGLU ocupa $S_e=3\cdot2048\cdot768\cdot2=9.437.184$ bytes. São $48\cdot128=6.144$ experts, cujos corpos somam 54\,GiB, e o checkpoint bf16 tem cerca de 61\,GB. A máquina tem GTX 1060 6\,GB, 16\,GB de RAM e um NVMe PCIe 3.0. A Tabela~\ref{tab:hw} resume as bandas medidas.
+
+\begin{table}[h]
+\centering\small
+\caption{Medições de hardware no Fedora (07/11/2026). Fonte: \texttt{docs/medicoes-hw-fedora-qwen3.md}.}
+\label{tab:hw}
+\begin{tabular}{lr}
+\toprule
+Medida & Valor \\
+\midrule
+Leitura \texttt{O\_DIRECT} sustentada do SSD & $\sim$0,71--0,80 GB/s \\
+Cópia host$\rightarrow$GPU (memória \textit{pinned}) & 12,5 GB/s; 0,75 ms/expert \\
+Trazer um expert do SSD & $\sim$10--13 ms \\
+$t_{tok}$ estimado (48 camadas $\times$ $\sim$1,4 ms; código ingênuo) & $\sim$68 ms \\
+Orçamento de experts novos por token vindos do SSD & $\sim$5--6 \\
+Orçamento de experts novos por token vindos da RAM & $\sim$90 \\
+Cache morno em RAM & $\sim$12--13 GB ($\sim$1.400 experts, $\sim$22\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+O orçamento da Tabela~\ref{tab:hw} já mostra o problema. Um token executa $48\cdot8=384$ experts, mas o SSD só entrega de 5 a 6 experts novos dentro de um $t_{tok}$. Um gate que decide no instante em que a camada executa obriga leituras síncronas do SSD.
+
+\paragraph{\textit{Offload} físico.} Os experts foram reempacotados em blocos contíguos alinhados a 4\,KiB num \textit{store} no SSD. Atenção, normas, embeddings, \texttt{lm\_head} e o gate original ficam num arquivo residente de 3.082.214.946 bytes. São três níveis reais: SSD $\rightarrow$ pool morno em RAM \textit{pinned} $\rightarrow$ pool quente na VRAM, com cópias assíncronas. Se um expert não chega a tempo, o token espera (\textit{stall}).
+
+\paragraph{Roteador LSTM de dois horizontes.} Um único LSTM lê \emph{só a sequência de ids de token}, sem o estado oculto do Transformer, e emite por camada os scores dos experts de uma posição futura. O horizonte longo $L_2\approx3$ tokens escolhe o conjunto morno (SSD$\rightarrow$RAM), com no máximo $b_2$ experts novos por token. O horizonte curto $L_1\approx1$ escolhe, dentro do morno, os $k_1$ experts por camada que sobem para a VRAM. A decisão da posição $t+L$ usa só tokens de índice $\le t$. A mistura é o softmax renormalizado sobre os experts quentes, como o \texttt{norm\_topk\_prob} do Qwen3. A regra de dois níveis é uma máscara determinística, idêntica no treino e na inferência. Não há penalidade de troca na loss: o orçamento de experts novos é uma restrição da arquitetura. Essa escolha veio da fase 1, em que a penalidade concentrou o roteamento.
+
+\paragraph{Treino.} LoRA (rank 4, $\alpha=8$) nas três projeções dos experts e o LSTM são treinados só com a loss de linguagem. Os pesos base ficam congelados e o gate original não roda. Configuração: $k_1=4$, $k_2=6$, $b_2=5$, $L_1=1$, $L_2=3$, \texttt{seq\_len} 32, lr $10^{-4}$ constante, 1.000 passos e semente 0. O compute é feito uma camada por vez na GPU, em fp32, porque a GTX 1060 (sm\_61) não executa bf16. O Adam fica na CPU em forma esparsa. A VRAM guarda um cache bf16 de 3\,GiB com 341 experts. O treino rodou com teto de memória de cgroup de 9\,GiB e sem swap. O LSTM tem uma camada, com embedding de 64 dimensões e estado oculto de 64.
+
+\paragraph{Engenharia de desempenho.} Antes da corrida longa, uma série de corridas curtas instrumentadas (\texttt{--time-log}, \texttt{torch.profiler}, py-spy) localizou o gargalo do passo. Ele estava no backward da LoRA, e não na leitura do SSD (Seção~\ref{sec:res2}). As correções viraram PRs incrementais (\#34--\#43): acumulação do gradiente da LoRA na fatia do expert, cache de experts na VRAM, \texttt{lm\_head} na VRAM, \textit{prefetch} ciente da VRAM e AdamW esparso exato.
+
+\paragraph{Avaliação.} PPL no WikiText-2 \textit{raw}, com 8.192 tokens pedidos em janelas determinísticas (\texttt{scripts/eval\_ppl.py}), nos splits \texttt{validation} e \texttt{test} e com contextos de 32 e 128 tokens.
+
+\section{Resultados}
+
+\subsection{Fase 1}
+
+\paragraph{Qualidade, trocas e latência.} A Tabela~\ref{tab:holdout} mostra o hold-out de teste nas três sementes, no orçamento de referência $1\times B$. Em todas as sementes, $\lambda>0$ reduz as trocas e a latência p50 em relação a $\lambda=0$, e a PPL não piora: fica cerca de 17--18 pontos abaixo na média. A Figura~\ref{fig:ppl_swaps} resume o compromisso qualidade $\times$ trocas.
+
+\begin{table}[h]
+\centering\small
+\caption{Fase 1, hold-out \texttt{test} no WikiText-2 ($1\times B$ = 8 experts quentes), GTX 1060. Média e desvio-padrão amostral em 3 sementes. Fontes: \texttt{results/holdout\_wikitext\_2026-11-02.md} (semente 0) e \texttt{results/holdout\_wikitext\_2026-11-03.md} (sementes 1 e 2, média e desvio).}
+\label{tab:holdout}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+Braço & PPL s0 & PPL s1 & PPL s2 & PPL média $\pm$ dp & trocas (s0/s1/s2) \\
+\midrule
+MoE $\lambda=0$ (= LRU) & 351,88 & 351,04 & 350,26 & $351{,}06\pm0{,}81$ & 13.890 / 14.124 / 15.854 \\
+MoE $\lambda=0{,}5$ & 337,37 & 334,21 & 328,68 & $333{,}42\pm4{,}40$ & 6.510 / 5.298 / 9.675 \\
+MoE $\lambda=1$ & 330,18 & 335,11 & 336,05 & $333{,}78\pm3{,}15$ & 6.370 / 5.196 / 5.694 \\
+Denso & 339,05 & 318,16$^\dagger$ & 327,09 & -- & -- \\
+\midrule
+\multicolumn{6}{l}{Latência p50 do forward (ms, \texttt{test}): $\lambda=0$: 82,43 / 90,37 / 89,48;\quad $\lambda=0{,}5$: 51,26 / 46,78 / 59,63;}\\
+\multicolumn{6}{l}{\hspace{4.6cm}$\lambda=1$: 45,20 / 45,43 / 44,46;\quad denso: 12,16 / --$^\dagger$ / 12,55.}\\
+\bottomrule
+\multicolumn{6}{l}{\footnotesize $^\dagger$Semente 1 do denso: retomada após falha, com batch 2 e 4.522 passos. A PPL não é comparável em regime, e a latência não entra (batch 2).}
+\end{tabular}}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.62\linewidth]{figuras/fase1_ppl_swaps.pdf}
+\caption{Fase 1: PPL de teste contra o número de trocas no hold-out ($1\times B$), três sementes por $\lambda$. As linhas pontilhadas são as PPL do LM denso nas três sementes. Dados da Tabela~\ref{tab:holdout}.}
+\label{fig:ppl_swaps}
+\end{figure}
+
+\paragraph{Dose--resposta do orçamento.} Sem retreino, variar o orçamento de avaliação entre 0,5$\times$, 1$\times$ e 2$\times B$ (4, 8 e 16 experts quentes) deixa a PPL praticamente plana. Na semente 0, em \texttt{test}, ela fica entre 351,87 e 351,89 para $\lambda=0$ e entre 330,18 e 330,46 para $\lambda=1$. A latência acompanha o orçamento: com $\lambda=0$, o p50 cai de 88,00\,ms (0,5$\times$) para 82,69\,ms (1$\times$) e 71,80\,ms (2$\times$); com $\lambda=1$, cai de 53,36 para 44,24 e 40,97\,ms (fonte: \texttt{results/dose\_response\_wikitext\_2026-11-02.md}).
+
+\paragraph{Alinhamento \textit{proxy} $\times$ emulador.} No conjunto agregado dos três $\lambda$ (7.008 passos de treino), a correlação de Pearson entre $C_{mem}$ e os bytes movidos é 0,970, e entre $C_{mem}$ e as trocas é 0,934. As de Spearman são 0,803 e 0,794. Dentro de cada $\lambda>0$, a correlação cai (Spearman 0,29--0,32), porque $C_{mem}$ fica quase constante (fonte: \texttt{results/proxy\_emulator\_wikitext\_2026-11-02.md}).
+
+\paragraph{Concentração do roteamento.} A Figura~\ref{fig:fase1treino} mostra a dinâmica de treino na semente 0. A entropia do roteador começa em 3,458 (perto de $\ln 32\approx3{,}466$) nos três $\lambda$ e termina em 3,029 ($\lambda=0$), 2,362 ($\lambda=0{,}5$) e 2,244 ($\lambda=1$). Os dois últimos valores se aproximam de $\ln 8\approx2{,}079$, a entropia de uma distribuição uniforme sobre os 8 experts quentes. O custo médio $C_{mem}$ por passo cai de 21,05 ($\lambda=0$) para 1,044 e 1,028, praticamente o custo do nível quente ($c=1$). As trocas médias por passo de treino caem de 66,4 para 23,2 e 19,0 (fonte: \texttt{outputs/proxy-emulator/summary.json}). Com $\lambda>0$, o roteador passa a mandar quase toda a massa para os experts que já estão na VRAM. É a concentração em poucos experts (``oligopólio'') que a loss de balanceamento deveria evitar. No hold-out, porém, essa concentração \emph{não} se traduziu em perda de qualidade.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{figuras/fase1_treino.pdf}
+\caption{Fase 1, semente 0: entropia do roteador (média das camadas), trocas por passo e $C_{mem}$ por passo durante o treino, para cada $\lambda$. Gerado a partir de \texttt{outputs/wikitext/lambda-*/train.jsonl}.}
+\label{fig:fase1treino}
+\end{figure}
+
+\subsection{Fase 2}
+\label{sec:res2}
+
+\paragraph{Onde estava o tempo.} Nas primeiras corridas instrumentadas de 3 passos (\texttt{seq\_len} 32), o passo levava cerca de 100\,s, dos quais cerca de 89\,s no backward. A leitura de experts no forward, na recomputação e no backward somava cerca de 15\,s (\texttt{outputs/qwen-lm-time-seq32-pr34-*}, passo 3: 101,7\,s de parede, 89,1\,s de backward). O py-spy mostrou que 87,7\% das amostras dos passos 2--3 estavam no motor do backward. Dentro dele, 36,2\% iam para o \texttt{select\_backward}, que materializava um tensor de zeros do parâmetro LoRA inteiro para cada expert, e 29,0\% para a acumulação densa de gradiente. A leitura do SSD (\texttt{pread}) respondia por 11,0\% (\texttt{outputs/qwen-lm-pyspy-seq32-20261111-133215/pyspy\_analysis.txt}). Ou seja, o SSD \emph{não} era o gargalo principal naquele ponto. Acumular o gradiente direto na fatia do expert (PR \#36) baixou o passo para 28,1\,s, com 17,0\,s de backward. As otimizações seguintes levaram o passo de 3 iterações para 3,5\,s (\texttt{outputs/qwen-lm-cold-D2-sparseadamw-*}).
+
+\paragraph{Tempo de treino: LSTM antecipado contra gate original.} Na corrida longa de 1.000 passos com o roteador LSTM, o passo médio foi de 3,29\,s (mediana 3,18\,s), ou cerca de 55 minutos no total, com pico de VRAM medido de 4.664\,MiB (\texttt{outputs/qwen-lm-lstm-1000-L1-20261112-134051/summary.json} e \texttt{vram\_mem.txt}). Uma tentativa de treinar o gate original do Qwen (top-4) sob o mesmo \textit{offload} foi interrompida após cerca de 13 passos, a cerca de 320\,s por passo e cerca de 3.300--3.800 leituras de experts do SSD por passo. Como o log dessa execução não foi preservado, o valor é aproximado e vem do acompanhamento da corrida. A diferença é de duas ordens de grandeza. O gate original só conhece os experts quando a camada executa e força leituras síncronas do SSD; o LSTM decide antes e respeita o orçamento de $b_2$ experts novos por token. O gate original top-8 sem \textit{offload} de experts não coube no orçamento de VRAM: alocou 5.478.979.584 bytes, contra um teto de 5.368.709.120 (\texttt{outputs/qwen-eval-qwenrouter-E1-20261112-133846/run.err}). Num bench de \textit{decode} (32 tokens, $k_1=4$, $b_2=5$), o modo antecipado teve \textit{stall} zero (\texttt{docs/metodo-router-lstm-adiantado.md}).
+
+\paragraph{Qualidade.} A Tabela~\ref{tab:ppl2} e a Figura~\ref{fig:lstm} resumem a perplexidade. No passo 0, com o LSTM no lugar do gate e sem treino, a PPL de validação interna (992 tokens) é 28.014. Ela cai para a faixa de 450--560 a partir do passo 500 e oscila depois disso (457, 456 e 551 nos passos 800, 900 e 1000). A loss de treino também se estabiliza a partir de cerca do passo 800. No protocolo final de 8.192 tokens, o checkpoint do passo 1000 tem PPL de teste 586,73 (contexto 32) e 518,39 (contexto 128). A vazão de avaliação, com os tokens de cada janela processados em paralelo (não é geração token a token), foi de cerca de 33 tok/s em janelas de 32 tokens (265 janelas) e 74 tok/s em janelas de 128 (65 janelas): o custo por forward tem uma parte fixa grande (percorrer as 48 camadas e trazer os experts da janela), e janelas maiores a amortizam --- cada janela custou cerca de 0,93~s com contexto 32 e 1,73~s com contexto 128.
+
+\begin{table}[h]
+\centering\small
+\caption{Fase 2: PPL no WikiText-2 \textit{raw} (8.192 tokens pedidos, janelas determinísticas) do checkpoint LSTM+LoRA após 1.000 passos. Fonte: \texttt{outputs/night-paper-20261113-114446/b-\{val,test\}-\{32,128\}.json}.}
+\label{tab:ppl2}
+\begin{tabular}{lcc}
+\toprule
+Split & contexto 32 & contexto 128 \\
+\midrule
+\texttt{validation} & 512,68 & 412,23 \\
+\texttt{test} & 586,73 & 518,39 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{figuras/fase2_lstm.pdf}
+\caption{Fase 2, corrida LSTM L1 de 1.000 passos: PPL de validação interna (992 tokens, escala log), loss de treino (média móvel de 50) e entropia do roteador LSTM. Gerado a partir de \texttt{outputs/qwen-lm-lstm-1000-L1-20261112-134051/summary.json}.}
+\label{fig:lstm}
+\end{figure}
+
+\paragraph{O roteador LSTM quase não se diferenciou.} Um diagnóstico importante está no próprio log de treino. A entropia média do softmax do LSTM sobre os 128 experts começou em 4,8520, exatamente $\ln128$ (distribuição uniforme), e terminou em 4,8471 após 1.000 passos. A entropia dos pesos de mistura sobre os 4 experts quentes foi de 1,3863 ($=\ln4$) para 1,3644 (Figura~\ref{fig:lstm}, à direita). Na prática, o LSTM continuou escolhendo experts e ponderando-os de forma quase uniforme. A norma do gradiente que chega ao LSTM é pequena: $3{,}4\times10^{-4}$ no primeiro passo e $2{,}0\times10^{-3}$ no último.
+
+\paragraph{Baselines ausentes.} As avaliações de referência nas mesmas janelas falharam por memória ou por dependências e ficaram sem número: o Qwen com gate original top-8 (etapa \texttt{a}), o gate top-4 treinado (etapas \texttt{c} e \texttt{d}) e os densos Qwen3-1.7B e 4B (etapa \texttt{e}) (\texttt{outputs/night-paper-20261113-114446/summary.json}). Medi-las exigiria horas de execução no mesmo hardware e não coube no prazo deste trabalho; sem elas, não comparamos a PPL do LSTM com a do modelo original nas mesmas janelas.
+
+\paragraph{Interação $\lambda\times\beta$ não explorada.} Na fase 1, o peso da loss de balanceamento ficou fixo em $\beta=0{,}01$ em todas as corridas, e só $\lambda$ variou. Não sabemos se a concentração do roteamento com $\lambda>0$ depende de $\lambda$ dominar $\beta$; um grid conjunto dos dois fica para trabalho futuro.
+
+\section{Discussão}
+
+\paragraph{Fase 1: a hipótese se confirma no ambiente emulado.} Penalizar o custo de memória reduziu à metade, ou mais, as trocas e a latência sem piorar a perplexidade. Na média, ela até melhorou. A explicação mais simples é que o MoE de 48\,M parâmetros, treinado por uma única época, ainda não aproveita bem a capacidade dos 32 experts. Concentrar o tráfego num subconjunto custa pouco em qualidade. O LM denso, com 16\,M parâmetros, tem PPL na mesma faixa e latência cerca de 4 vezes menor, o que reforça que, nessa escala, a esparsidade não estava trazendo ganho de qualidade.
+
+\paragraph{O colapso.} A penalidade de memória empurra o roteador para os experts já quentes, mesmo com a loss de balanceamento. A entropia cai para perto de $\ln8$ e $C_{mem}$ encosta no mínimo. É um colapso no sentido de \emph{diversidade de roteamento} (um ``oligopólio'' dos experts residentes), e não um colapso de qualidade. Com $\lambda=0$ não há concentração, mas o modelo faz cerca de 66 trocas por passo de treino e o forward fica cerca de 1,8 vez mais lento. Numa máquina em que as trocas fossem reais (SSD), isso tornaria o treino lento. Daí o dilema entre um $\lambda$ alto, que concentra, e um $\lambda$ baixo, que troca demais. Uma saída é treinar com $\lambda$ baixo em hardware grande e executar em hardware pequeno. Não testamos valores intermediários de $\lambda$, como 0,1, nem um modelo grande o bastante para que a concentração custe qualidade. Essas são as lacunas mais importantes da fase 1. Também observamos que, com $\lambda>0$, as trocas por passo crescem ao longo do treino, de menos de 10 para cerca de 30 (Figura~\ref{fig:fase1treino}), embora $C_{mem}$ fique constante. O conjunto quente continua mudando, mas o \textit{proxy} esperado deixa de enxergar essa rotatividade.
+
+\paragraph{Limite conceitual da fase 1.} O teto de 8 experts quentes é artificial: o modelo cabe na GPU, e as trocas são contadas pelo emulador, não pagas em I/O real. Por isso a fase 1 valida o \emph{comportamento} do roteador, mas não a viabilidade em hardware pequeno. Isso motivou a fase 2.
+
+\paragraph{Fase 2: a hipótese se confirma só em parte.} A parte de sistema se confirma. Decidir com antecedência quais experts trazer transformou um passo de treino inviável, de cerca de 320\,s, num passo de cerca de 3,3\,s, e permitiu treinar LoRA num MoE de 30\,B numa GPU de 6\,GB, com o checkpoint inteiro no SSD. A parte de qualidade é refutada nesta configuração: a PPL ficou na casa de 400--590 e se estabilizou.
+
+\paragraph{Por que o LSTM não preserva a qualidade (hipótese).} O gate original de cada camada decide com o estado oculto produzido pela camada anterior, uma representação atual e muito refinada do contexto. A análise de roteamento do Mixtral~\cite{jiang2024mixtral} indica que os experts se especializam em funções sintáticas e superficiais de granularidade fina, e não em temas. Se for assim, a escolha certa depende de detalhes do token atual e do estado imediato, e um roteador que antecipa a partir só dos ids de token, com informação mais antiga e sem o estado interno, não tem como tomar decisões tão precisas. De forma consistente com essa análise, levantamos a hipótese de que a granularidade fina dos experts explica a perda de qualidade. A entropia quase uniforme do LSTM durante todo o treino é compatível com isso: o roteador não encontrou nos tokens um sinal forte para discriminar experts. Não medimos a granularidade diretamente, então isto é uma hipótese, não uma conclusão.
+
+\paragraph{Outros fatores que não isolamos.} (i)~Usamos $k_1=4$ experts por camada, metade dos 8 do modelo original. (ii)~A LoRA de rank 4 pode ser pequena para realinhar 6.144 experts a um novo roteador. (iii)~O contexto de treino foi curto (32 tokens) e o de avaliação foi de 32 e 128. A PPL melhora de 586,73 para 518,39 ao passar de 32 para 128 tokens, mas o modelo suporta contextos muito maiores. (iv)~O gradiente que chega ao LSTM é pequeno, e o roteador pode simplesmente não ter treinado o bastante. Sem o baseline do gate original nas mesmas janelas, não dá para separar quanto da PPL vem do roteador, de $k_1=4$ ou do contexto curto.
+
+\paragraph{Desafios.} A maior parte do esforço da fase 2 foi engenharia de sistemas: reempacotar 54\,GiB de experts sem travar a máquina (um download de 61\,GB sem limite de banda travou o PC), caber em 9\,GiB de RAM sem swap, contornar a falta de bf16 na GTX 1060 e achar, com profiling, que o gargalo era o backward da LoRA e não o SSD.
+
+\section{Conclusão e trabalhos futuros}
+\label{sec:conclusao}
+
+Investigamos se um roteamento consciente da hierarquia de memória permite treinar e executar MoE em hardware pequeno. No MoE emulado, a hipótese se confirma: a penalidade de memória reduz trocas e latência sem perda de perplexidade em três sementes, ao custo de concentrar o roteamento nos experts residentes. No Qwen3-30B-A3B real, a antecipação por um roteador LSTM resolve o gargalo de I/O e baixa o passo de treino em duas ordens de grandeza, mas não preserva a qualidade de linguagem. A hipótese é, portanto, confirmada na dimensão de sistema e refutada na de qualidade, com um roteador que só lê tokens.
+
+\paragraph{Trabalhos futuros.} Os passos imediatos são medir os baselines que faltam nas mesmas janelas (gate original, densos Qwen3-1.7B/4B), testar $\lambda$ intermediários na fase 1 e usar o gate original para \emph{antecipar} RAM$\rightarrow$VRAM em vez de substituí-lo. A direção mais promissora, sugerida pelos resultados da fase 2, é não colocar o roteador antecipado no lugar do gate para escolher entre experts de granularidade fina. Em vez de trocar o gate, manteríamos o roteador original para a maior parte dos experts e acrescentaríamos alguns \textit{slots} escolhidos por um roteador antecipado, que buscaria num banco separado e muito maior de experts pequenos (milhares). Esses experts funcionariam como uma memória de conhecimento ``de neurônios'', na linha do PEER~\cite{he2024peer} e das \textit{memory layers}~\cite{berges2024memory}. Como a escolha é antecipada, esse banco poderia viver no SSD e ser trazido por \textit{prefetch}, exatamente o regime em que o LSTM se mostrou eficaz.
+
+\begin{thebibliography}{99}\small
+\bibitem{shazeer2017} N. Shazeer, A. Mirhoseini, K. Maziarz et al. Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer. ICLR, 2017. arXiv:1701.06538.
+\bibitem{fedus2022} W. Fedus, B. Zoph, N. Shazeer. Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity. JMLR 23, 2022. arXiv:2101.03961.
+\bibitem{jiang2024mixtral} A. Q. Jiang, A. Sablayrolles, A. Roux et al. Mixtral of Experts. arXiv:2401.04088, 2024.
+\bibitem{muennighoff2024olmoe} N. Muennighoff, L. Soldaini, D. Groeneveld et al. OLMoE: Open Mixture-of-Experts Language Models. arXiv:2409.02060, 2024.
+\bibitem{qwen3} A. Yang et al. (Qwen Team). Qwen3 Technical Report. arXiv:2505.09388, 2025.
+\bibitem{eliseev2023} A. Eliseev, D. Mazur. Fast Inference of Mixture-of-Experts Language Models with Offloading. arXiv:2312.17238, 2023.
+\bibitem{alizadeh2023} K. Alizadeh et al. LLM in a flash: Efficient Large Language Model Inference with Limited Memory. arXiv:2312.11514, 2023.
+\bibitem{song2023} Y. Song et al. PowerInfer: Fast Large Language Model Serving with a Consumer-grade GPU. arXiv:2312.12456, 2023.
+\bibitem{hwang2024pregated} R. Hwang, J. Wei, S. Cao et al. Pre-gated MoE: An Algorithm-System Co-Design for Fast and Scalable Mixture-of-Expert Inference. ISCA, 2024. arXiv:2308.12066.
+\bibitem{he2024peer} X. O. He. Mixture of A Million Experts. arXiv:2407.04153, 2024.
+\bibitem{berges2024memory} V.-P. Berges, B. Oğuz, D. Haziza et al. Memory Layers at Scale. arXiv:2412.09764, 2024.
+\bibitem{hu2021lora} E. J. Hu, Y. Shen, P. Wallis et al. LoRA: Low-Rank Adaptation of Large Language Models. arXiv:2106.09685, 2021.
+\bibitem{merity2016} S. Merity, C. Xiong, J. Bradbury, R. Socher. Pointer Sentinel Mixture Models. arXiv:1609.07843, 2016.
+\end{thebibliography}
+
+\end{document}

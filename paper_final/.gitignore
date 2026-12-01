@@ -1,0 +1,9 @@
+*.aux
+*.log
+*.out
+*.nav
+*.snm
+*.toc
+*.stdout.txt
+*.zip
+*.bak*
